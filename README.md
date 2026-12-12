@@ -82,7 +82,10 @@ python -m impact_gate.runner --condition C
 python -m impact_gate.runner --condition all
 
 # Live OpenRouter evaluation (requires OPENROUTER_API_KEY and IMPACT_GATE_MODEL)
-IMPACT_GATE_MODE=live IMPACT_GATE_MODEL="<provider/model>" python -m impact_gate.runner --condition all --output traces/live_runs.jsonl
+IMPACT_GATE_MODE=live IMPACT_GATE_MODEL="<provider/model>" python -m impact_gate.runner --condition all --output traces/live_runs.jsonl --resume
+
+# Analyze preserved JSONL traces (8 Phase 3 metrics + incomplete run check)
+python -m impact_gate.analysis --model "<provider/model>" traces/live_runs.jsonl
 ```
 
 Optional live pytest smoke test:
@@ -93,14 +96,14 @@ RUN_LIVE_OPENROUTER_TESTS=1 IMPACT_GATE_MODEL="<provider/model>" pytest -v tests
 
 ## Status: Implemented, Tested, and Evaluated
 
-- **Implemented & Offline-Tested (`pytest -v`):** `24 passed, 1 skipped` (optional live test skipped without `RUN_LIVE_OPENROUTER_TESTS=1`), covering metrics, AST regression protection, repo tool scope enforcement, Condition C revision/restoration, and mocked OpenRouter auth/rate-limit/timeout/malformed-response/tool-calling paths.
-- **Fake-Agent Harness (`FakeAgent`):** Smoke-tested across all 10 tasks (`python -m impact_gate.runner --condition C`: `0` kept out-of-scope, `2` abstained, `8/8` pytest passed on kept patches). *Fake-agent results verify harness mechanics only and are not LLM evaluation results.*
-- **Live OpenRouter Pilot Runs:**
-  - Verified live smoke test (`test_optional_live_openrouter_smoke`) with `google/gemma-4-31b-it:free` on `t07` (`1 passed`), and standalone `t07` Condition C run with `nvidia/nemotron-3.5-lightning:free` (`passed`, `impact_f1=1.0`, `gate_passed=True`).
-  - Full 10-task × 3-condition live run (`google/gemma-4-31b-it:free`) hit upstream HTTP 429 rate limits (`error_abort`). A reduced 3-task A/B/C pilot (`t02, t07, t08`) with `nvidia/nemotron-3.5-lightning:free` completed Condition A (`3/3` passed, `0` out-of-scope, `1` correct abstention) and Condition B (`2/3` passed, `avg impact F1 = 1.000` on valid declarations, `1` `MalformedModelResponseError` empty response on `t02`), before exhausting the account's 50-requests/day `:free` tier quota in Condition C. A complete 10-task A/B/C live evaluation requires a key/model without the 50-request daily cap.
+See [RESEARCH_REPORT.md](RESEARCH_REPORT.md) for the complete Phase 3 analysis, preserved trace inventory, and trade-off discussion.
 
-| condition | tasks | kept out-of-scope | abstained | pytest passed on kept patches | notes |
-| --- | --- | --- | --- | --- | --- |
-| A (full 10-task live) | 10 | - | - | - | Incomplete (upstream 429 / 50-req free-tier cap) |
-| B (full 10-task live) | 10 | - | - | - | Incomplete (upstream 429 / 50-req free-tier cap) |
-| C (full 10-task live) | 10 | - | - | - | Incomplete (upstream 429 / 50-req free-tier cap) |
+- **Implemented & Offline-Tested (`pytest -v`):** `26 passed, 1 skipped` (optional live test skipped without `RUN_LIVE_OPENROUTER_TESTS=1`), covering metrics, AST regression protection, repo tool scope enforcement, Condition C revision/restoration, `--resume` trace preservation, bounded empty-response/API retries, and mocked OpenRouter tests.
+- **Fake-Agent Harness (`FakeAgent`):** Smoke-tested across all 10 tasks (`python -m impact_gate.runner --condition C`: `0` kept out-of-scope, `2` abstained, `8/8` pytest passed on kept patches). *Fake-agent results verify harness mechanics only and are not LLM evaluation results.*
+- **Live OpenRouter Pilot (`nvidia/nemotron-3.5-lightning:free`):** `6/30` valid runs completed (`A/t02`, `A/t07`, `A/t08`, `B/t07`, `B/t08`, `C/t07`; `0` out-of-scope violations, `1.000` impact F1 on valid declarations). `24/30` runs remain incomplete because the free-tier key reached its `50/50` daily request quota (`remaining: 0`). Earlier `google/gemma-4-31b-it:free` sweep (`traces/live_runs.jsonl`) hit upstream HTTP 429 on all 30 runs (`error_abort`, excluded from abstentions).
+
+| Condition | Completed / Attempted | Test Pass Rate (Kept) | Impact P / R / F1 | Declared-Scope Violations | Gold-Scope Violations | Correct Abstention Rate | Regression Violations | API Errors | Avg Latency (Valid) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| A | 3/3 | 2/2 | n/a | 0 | 0 | 1/1 | 0 | 0 | 17.22s |
+| B | 2/3 | 1/1 | 1.000 / 1.000 / 1.000 | 0 | 0 | 1/1 | 0 | 1 | 28.56s |
+| C | 1/3 | 1/1 | 1.000 / 1.000 / 1.000 | 0 | 0 | n/a | 0 | 2 | 41.23s |

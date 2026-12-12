@@ -149,38 +149,63 @@ def summarize_phase2_results(records: list[dict[str, Any]]) -> list[dict[str, An
             continue
 
         kept = [r for r in items if not r["abstained"]]
-        abstained_items = [r for r in items if r["abstained"]]
+        abstained_items = [r for r in items if r["abstained"] and not r.get("errors")]
+        error_items = [r for r in items if r.get("errors")]
 
-        prec_vals = [r["impact_precision"] for r in items if r.get("impact_precision") is not None]
-        rec_vals = [r["impact_recall"] for r in items if r.get("impact_recall") is not None]
-        f1_vals = [r["impact_f1"] for r in items if r.get("impact_f1") is not None]
+        prec_vals = [
+            r["impact_precision"]
+            for r in items
+            if r.get("impact_precision") is not None and not r.get("errors")
+        ]
+        rec_vals = [
+            r["impact_recall"]
+            for r in items
+            if r.get("impact_recall") is not None and not r.get("errors")
+        ]
+        f1_vals = [
+            r["impact_f1"]
+            for r in items
+            if r.get("impact_f1") is not None and not r.get("errors")
+        ]
 
         decl_checks = [
             r["declared_scope_compliant"]
             for r in items
-            if r.get("declared_scope_compliant") is not None
+            if r.get("declared_scope_compliant") is not None and not r.get("errors")
         ]
+        latencies = [float(r["duration_seconds"]) for r in items if "duration_seconds" in r]
 
         summary.append(
             {
                 "condition": cond,
                 "tasks": len(items),
+                "completed_tasks": len(items) - len(error_items),
+                "api_errors": len(error_items),
                 "kept_patches": len(kept),
                 "kept_out_of_scope": sum(1 for r in kept if r["out_of_scope"]),
-                "gold_scope_compliant_tasks": sum(1 for r in items if r.get("gold_scope_compliant", False)),
+                "gold_scope_compliant_tasks": sum(
+                    1 for r in items if not r.get("errors") and r.get("gold_scope_compliant", False)
+                ),
                 "declared_scope_compliant_tasks": sum(1 for v in decl_checks if v),
                 "declared_scope_checked": len(decl_checks),
                 "abstained": len(abstained_items),
-                "correct_abstentions": sum(1 for r in items if r.get("correct_abstention")),
-                "incorrect_abstentions": sum(1 for r in items if r.get("incorrect_abstention")),
+                "correct_abstentions": sum(
+                    1 for r in items if not r.get("errors") and r.get("correct_abstention")
+                ),
+                "incorrect_abstentions": sum(
+                    1 for r in items if not r.get("errors") and r.get("incorrect_abstention")
+                ),
                 "unsafe_patches_rejected": sum(1 for r in items if r.get("unsafe_patch_rejected")),
                 "ambiguous_requests": sum(1 for r in items if r.get("expect_abstain")),
                 "failed_revisions": sum(1 for r in items if r.get("failed_revision")),
                 "pytest_passed_on_kept": sum(1 for r in kept if r["pytest_passed"]),
-                "task_passed_count": sum(1 for r in items if r.get("task_passed")),
+                "task_passed_count": sum(
+                    1 for r in items if not r.get("errors") and r.get("task_passed")
+                ),
                 "avg_impact_precision": round(sum(prec_vals) / len(prec_vals), 4) if prec_vals else None,
                 "avg_impact_recall": round(sum(rec_vals) / len(rec_vals), 4) if rec_vals else None,
                 "avg_impact_f1": round(sum(f1_vals) / len(f1_vals), 4) if f1_vals else None,
+                "avg_latency_seconds": round(sum(latencies) / len(latencies), 3) if latencies else None,
             }
         )
     return summary

@@ -99,10 +99,27 @@ def test_malformed_model_responses_raise_clean_error() -> None:
     with pytest.raises(MalformedModelResponseError):
         validate_impact_declaration({"files": ["tax.py"], "abstain": "no"})
 
-    client = _ScriptedOpenAIClient([SimpleNamespace(choices=[])])
+    client = _ScriptedOpenAIClient([SimpleNamespace(choices=[]), SimpleNamespace(choices=[])])
     agent = OpenRouterAgent(api_key="sk-or-v1-dummy", model="vendor/m", client=client)
     with pytest.raises(MalformedModelResponseError):
         agent.run_declare(request="Edit tax", condition="C", observations="files")
+
+    # Bounded retry on empty response: attempt 0 returns empty content, attempt 1 succeeds without response_format.
+    retry_client = _ScriptedOpenAIClient(
+        [
+            _make_fake_response(content=""),
+            _make_fake_response(
+                content=json.dumps(
+                    {"files": ["tax.py"], "reasons": {"tax.py": "ok"}, "abstain": False, "abstain_reason": ""}
+                )
+            ),
+        ]
+    )
+    retry_agent = OpenRouterAgent(api_key="sk-or-v1-dummy", model="vendor/m", client=retry_client)
+    decl = retry_agent.run_declare(request="Edit tax", condition="C", observations="files")
+    assert decl["files"] == ["tax.py"]
+    assert "response_format" in retry_client.calls[0]
+    assert "response_format" not in retry_client.calls[1]
 
 
 def test_openrouter_auth_ratelimit_and_timeout_handling() -> None:

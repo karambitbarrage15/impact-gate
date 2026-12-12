@@ -188,3 +188,40 @@ def test_full_fake_benchmark_writes_extended_jsonl(tmp_path: Path) -> None:
         "gold_scope_compliant",
     ):
         assert key in sample
+
+
+def test_runner_resume_preserves_completed_and_reruns_errored(tmp_path: Path) -> None:
+    traces_file = tmp_path / "resume.jsonl"
+    # Pre-seed one valid record (t01) and one errored record (t02) for fake model.
+    valid_t01 = {
+        "task_id": "t01",
+        "condition": "C",
+        "model": "fake",
+        "abstained": False,
+        "errors": [],
+        "marker": "preserved",
+    }
+    errored_t02 = {
+        "task_id": "t02",
+        "condition": "C",
+        "model": "fake",
+        "abstained": True,
+        "errors": ["transient failure"],
+    }
+    traces_file.write_text(
+        json.dumps(valid_t01) + "\n" + json.dumps(errored_t02) + "\n",
+        encoding="utf-8",
+    )
+
+    records = run_benchmark(
+        conditions=["C"],
+        tasks_path=TASKS_JSON,
+        toy_repo_path=TOY_REPO,
+        traces_path=traces_file,
+        task_ids=["t01", "t02"],
+        resume=True,
+    )
+    assert len(records) == 2
+    assert records[0]["marker"] == "preserved"
+    assert records[1]["errors"] == []
+    assert records[1]["task_passed"] is True

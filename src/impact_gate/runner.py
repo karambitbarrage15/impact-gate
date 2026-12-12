@@ -486,6 +486,23 @@ def format_summary_table(summary: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _load_completed_records(traces_path: Path, target_model: str | None) -> dict[tuple[str, str], dict[str, Any]]:
+    """Load completed non-error records keyed by `(condition, task_id)` for resume."""
+    if not traces_path.exists():
+        return {}
+    preserved: dict[tuple[str, str], dict[str, Any]] = {}
+    for line in traces_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        rec = json.loads(line)
+        if rec.get("errors"):
+            continue
+        if target_model and rec.get("model") != target_model:
+            continue
+        preserved[(rec["condition"], rec["task_id"])] = rec
+    return preserved
+
+
 def run_benchmark(
     *,
     conditions: list[str],
@@ -496,31 +513,47 @@ def run_benchmark(
     model_name: str | None = None,
     mode: str | None = None,
     task_ids: list[str] | None = None,
+    resume: bool = False,
 ) -> list[dict[str, Any]]:
-    """Run tasks in `tasks.json` for `conditions` and write JSONL traces."""
+    """Run tasks in `tasks.json` for `conditions` and write JSONL traces incrementally."""
     tasks = load_tasks(tasks_path)
     if task_ids:
         wanted = set(task_ids)
         tasks = [t for t in tasks if t["id"] in wanted]
+
+    resolved_agent = resolve_agent(agent=agent, model_name=model_name, mode=mode)
+    active_model = getattr(resolved_agent, "model", None)
+    out_path = Path(traces_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    preserved = _load_completed_records(out_path, active_model) if resume else {}
     records: list[dict[str, Any]] = []
+
+    def _flush() -> None:
+        with out_path.open("w", encoding="utf-8") as fh:
+            for item in records:
+                fh.write(json.dumps(item) + "\n")
+
     for cond in conditions:
         for task in tasks:
+            key = (cond, task["id"])
+            if resume and key in preserved:
+                records.append(preserved[key])
+                _flush()
+                continue
             rec = run_task(
                 task,
                 cond,
                 toy_repo_path=toy_repo_path,
-                agent=agent,
+                agent=resolved_agent,
                 model_name=model_name,
                 mode=mode,
             )
             records.append(rec)
+            _flush()
 
-    out_path = Path(traces_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w", encoding="utf-8") as fh:
-        for rec in records:
-            fh.write(json.dumps(rec) + "\n")
-
+    if not records:
+        _flush()
     return records
 
 
@@ -551,6 +584,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional comma-separated subset of task IDs (e.g., t02,t07,t08). Default runs all tasks.",
     )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Preserve completed non-error records in --output and run only missing/errored tasks.",
+    )
     args = parser.parse_args(argv)
 
     conditions = ["A", "B", "C"] if args.condition == "all" else [args.condition]
@@ -563,6 +601,7 @@ def main(argv: list[str] | None = None) -> int:
         model_name=args.model,
         mode=args.mode,
         task_ids=selected_task_ids,
+        resume=args.resume,
     )
     print(format_summary_table(summarize_results(records)))
     return 0

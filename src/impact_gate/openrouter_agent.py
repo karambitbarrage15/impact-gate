@@ -273,6 +273,13 @@ class OpenRouterAgent:
                 raise OpenRouterAPIError(f"OpenRouter rejected request: {msg}") from exc
             except (openai.APIConnectionError, openai.APIStatusError) as exc:
                 msg = redact_secrets(str(exc), self._api_key)
+                status_code = getattr(exc, "status_code", None)
+                is_transient = isinstance(exc, openai.APIConnectionError) or (
+                    isinstance(status_code, int) and status_code >= 500
+                )
+                if is_transient and attempt < 1:
+                    self._sleep(1.5)
+                    continue
                 raise OpenRouterAPIError(f"OpenRouter API error: {msg}") from exc
             except Exception as exc:
                 msg = redact_secrets(str(exc), self._api_key)
@@ -448,14 +455,25 @@ class OpenRouterAgent:
             },
         ]
 
-        resp = self._chat_completion(
-            messages=messages,
-            response_format={"type": "json_object"},
-        )
-        msg = self._extract_message(resp)
-        raw_content = getattr(msg, "content", None) or ""
-        payload = extract_json_object(raw_content)
-        return validate_impact_declaration(payload)
+        last_error: MalformedModelResponseError | None = None
+        for attempt in range(2):
+            resp = self._chat_completion(
+                messages=messages,
+                response_format=({"type": "json_object"} if attempt == 0 else None),
+            )
+            msg = self._extract_message(resp)
+            raw_content = getattr(msg, "content", None) or ""
+            try:
+                payload = extract_json_object(raw_content)
+                return validate_impact_declaration(payload)
+            except MalformedModelResponseError as exc:
+                last_error = exc
+                if attempt == 0:
+                    continue
+                raise
+
+        assert last_error is not None
+        raise last_error
 
     def run_edit(
         self,
