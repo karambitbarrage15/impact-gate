@@ -145,6 +145,7 @@ def run_tests_in_repo(repo_dir: str | Path) -> dict[str, Any]:
     root = Path(repo_dir).resolve()
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     proc = subprocess.run(
         [sys.executable, "-m", "pytest", "-q"],
         cwd=str(root),
