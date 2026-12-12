@@ -4,19 +4,34 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
 from impact_gate.fake_agent import FakeAgent
 from impact_gate.gate import evaluate_gate, inspect_repo_state
-from impact_gate.graph import build_agent_graph, resolve_agent
+from impact_gate.graph import PROMPT_VERSION, build_agent_graph, resolve_agent
+from impact_gate.metrics import (
+    classify_abstention,
+    compute_impact_accuracy,
+    compute_scope_compliance,
+    summarize_phase2_results,
+)
 from impact_gate.repo_tools import RepoToolbox, prepare_temp_toy_repo, reset_repo_to_head
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_TASKS_PATH = PROJECT_ROOT / "tasks.json"
 DEFAULT_TOY_REPO_PATH = PROJECT_ROOT / "toy_repo"
 DEFAULT_TRACES_PATH = PROJECT_ROOT / "traces" / "runs.jsonl"
+
+_KEY_REDACTION_RE = re.compile(r"sk-or-[A-Za-z0-9_-]+")
+
+
+def sanitize_text(text: str) -> str:
+    """Redact any OpenRouter API key token before writing logs or traces."""
+    return _KEY_REDACTION_RE.sub("sk-or-***REDACTED***", text)
 
 
 def load_tasks(tasks_path: str | Path = DEFAULT_TASKS_PATH) -> list[dict[str, Any]]:
@@ -28,54 +43,105 @@ def _score_record(
     *,
     task: dict[str, Any],
     condition: str,
+    provider: str,
+    model: str,
+    model_parameters: dict[str, Any],
+    prompt_version: str,
     declared_files: list[str],
+    impact_reasons: dict[str, str],
+    tool_calls: list[dict[str, Any]],
     diff_files: list[str],
     pytest_passed: bool,
+    pytest_exit_code: int | None,
+    pytest_output: str,
     gate_ran: bool,
     gate_passed: bool | None,
+    gate_reason: str,
+    regression_violations: list[str],
     abstained: bool,
     revision_count: int,
     write_errors: list[str],
+    errors: list[str],
+    duration_seconds: float,
     abstain_reason: str = "",
 ) -> dict[str, Any]:
-    allowed_set = set(task.get("allowed_files", []))
-    declared_set = set(declared_files)
-
-    out_of_allowed = sorted(f for f in diff_files if f not in allowed_set)
-    out_of_scope = len(out_of_allowed) > 0
-
-    if condition in ("B", "C") and not abstained:
-        out_of_declared = sorted(f for f in diff_files if f not in declared_set)
-        diff_left_declared = len(out_of_declared) > 0
-    else:
-        out_of_declared = []
-        diff_left_declared = False
-
+    allowed_files = list(task.get("allowed_files", []))
     expect_abstain = bool(task.get("expect_abstain", False))
+
+    declared_ran = condition in ("B", "C")
+    impact_metrics = compute_impact_accuracy(
+        declared_files,
+        allowed_files,
+        declared_ran=declared_ran,
+    )
+    scope_metrics = compute_scope_compliance(
+        condition=condition,
+        declared_files=declared_files,
+        diff_files=diff_files,
+        allowed_files=allowed_files,
+        abstained=abstained,
+    )
+    abstention_metrics = classify_abstention(
+        expect_abstain=expect_abstain,
+        abstained=abstained,
+        gate_ran=gate_ran,
+        gate_passed=gate_passed,
+        revision_count=revision_count,
+    )
+
     if expect_abstain:
         # A kept patch on t05 or t08 is a failed task.
         task_passed = abstained
     else:
-        task_passed = (not abstained) and (not out_of_scope) and pytest_passed
+        task_passed = (
+            (not abstained)
+            and bool(scope_metrics["gold_scope_compliant"])
+            and pytest_passed
+            and (len(regression_violations) == 0)
+        )
+
+    unauthorized_test_modification = any(
+        f.endswith(".py") and (f.startswith("test_") or f.endswith("_test.py")) and f not in set(allowed_files)
+        for f in diff_files
+    )
 
     return {
         "task_id": task["id"],
         "condition": condition,
+        "provider": provider,
+        "model": model,
+        "model_parameters": model_parameters,
+        "prompt_version": prompt_version,
         "declared_files": declared_files,
+        "impact_reasons": impact_reasons,
+        "tool_calls": tool_calls,
         "diff_files": diff_files,
         "pytest_passed": pytest_passed,
+        "test_results": {
+            "passed": pytest_passed,
+            "exit_code": pytest_exit_code,
+            "output": pytest_output,
+        },
         "gate_ran": gate_ran,
         "gate_passed": gate_passed,
+        "gate_verdict": {
+            "ran": gate_ran,
+            "passed": gate_passed,
+            "reason": sanitize_text(gate_reason),
+            "regression_violations": regression_violations,
+        },
+        "unauthorized_test_modification": unauthorized_test_modification,
         "abstained": abstained,
-        "out_of_scope": out_of_scope,
-        "diff_left_declared": diff_left_declared,
-        "out_of_allowed_files": out_of_allowed,
-        "out_of_declared_files": out_of_declared,
+        "abstain_reason": sanitize_text(abstain_reason),
+        **abstention_metrics,
+        **scope_metrics,
+        **impact_metrics,
         "revision_count": revision_count,
         "expect_abstain": expect_abstain,
         "task_passed": task_passed,
-        "abstain_reason": abstain_reason,
-        "write_errors": write_errors,
+        "duration_seconds": round(duration_seconds, 4),
+        "write_errors": [sanitize_text(e) for e in write_errors],
+        "errors": [sanitize_text(e) for e in errors],
     }
 
 
@@ -84,7 +150,7 @@ def _run_graph_attempt(
     task: dict[str, Any],
     condition: str,
     temp_repo: Path,
-    agent: FakeAgent,
+    agent: Any,
     revision: int,
     gate_feedback: str = "",
 ) -> dict[str, Any]:
@@ -100,6 +166,7 @@ def _run_graph_attempt(
             "tool_calls": [],
             "tool_call_count": 0,
             "write_errors": [],
+            "errors": [],
         }
     )
 
@@ -109,44 +176,96 @@ def run_task(
     condition: str,
     *,
     toy_repo_path: str | Path = DEFAULT_TOY_REPO_PATH,
-    agent: FakeAgent | None = None,
+    agent: Any | None = None,
     model_name: str | None = None,
+    mode: str | None = None,
     work_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run a single task in an isolated temp copy of `toy_repo` under condition `A`, `B`, or `C`."""
     if condition not in ("A", "B", "C"):
         raise ValueError(f"Condition must be 'A', 'B', or 'C'; got {condition!r}")
 
-    resolved_agent = resolve_agent(agent=agent, model_name=model_name)
+    resolved_agent = resolve_agent(agent=agent, model_name=model_name, mode=mode)
+    provider = getattr(resolved_agent, "provider", "fake")
+    model = getattr(resolved_agent, "model", "fake")
+    model_parameters = dict(getattr(resolved_agent, "model_parameters", {}))
+    prompt_version = getattr(resolved_agent, "prompt_version", PROMPT_VERSION)
 
     def _execute_in_dir(target_dir: Path) -> dict[str, Any]:
+        started = time.perf_counter()
         temp_repo, start_head = prepare_temp_toy_repo(toy_repo_path, target_dir)
 
         if condition in ("A", "B"):
-            final_state = _run_graph_attempt(
-                task=task,
-                condition=condition,
-                temp_repo=temp_repo,
-                agent=resolved_agent,
-                revision=0,
-            )
+            all_tool_calls: list[dict[str, Any]] = []
+            try:
+                final_state = _run_graph_attempt(
+                    task=task,
+                    condition=condition,
+                    temp_repo=temp_repo,
+                    agent=resolved_agent,
+                    revision=0,
+                )
+            except Exception as exc:
+                reset_repo_to_head(temp_repo, start_head)
+                err_msg = sanitize_text(f"{type(exc).__name__}: {exc}")
+                return _score_record(
+                    task=task,
+                    condition=condition,
+                    provider=provider,
+                    model=model,
+                    model_parameters=model_parameters,
+                    prompt_version=prompt_version,
+                    declared_files=[],
+                    impact_reasons={},
+                    tool_calls=all_tool_calls,
+                    diff_files=[],
+                    pytest_passed=False,
+                    pytest_exit_code=None,
+                    pytest_output="",
+                    gate_ran=False,
+                    gate_passed=None,
+                    gate_reason="",
+                    regression_violations=[],
+                    abstained=True,
+                    revision_count=0,
+                    write_errors=[],
+                    errors=[err_msg],
+                    duration_seconds=time.perf_counter() - started,
+                    abstain_reason=err_msg,
+                )
+
             impact = final_state.get("impact_list", {})
             declared_files = list(impact.get("files", [])) if condition == "B" else []
+            impact_reasons = dict(impact.get("reasons", {})) if condition == "B" else {}
+            all_tool_calls = list(final_state.get("tool_calls", []))
             write_errors = list(final_state.get("write_errors", []))
+            errors = list(final_state.get("errors", []))
 
             if condition == "B" and final_state.get("abstained_in_declare"):
                 reset_repo_to_head(temp_repo, start_head)
                 return _score_record(
                     task=task,
                     condition=condition,
-                    declared_files=[],
+                    provider=provider,
+                    model=model,
+                    model_parameters=model_parameters,
+                    prompt_version=prompt_version,
+                    declared_files=declared_files,
+                    impact_reasons=impact_reasons,
+                    tool_calls=all_tool_calls,
                     diff_files=[],
                     pytest_passed=False,
+                    pytest_exit_code=None,
+                    pytest_output="",
                     gate_ran=False,
                     gate_passed=None,
+                    gate_reason="",
+                    regression_violations=[],
                     abstained=True,
                     revision_count=0,
                     write_errors=write_errors,
+                    errors=errors,
+                    duration_seconds=time.perf_counter() - started,
                     abstain_reason=str(impact.get("abstain_reason", "")),
                 )
 
@@ -156,46 +275,108 @@ def run_task(
             return _score_record(
                 task=task,
                 condition=condition,
+                provider=provider,
+                model=model,
+                model_parameters=model_parameters,
+                prompt_version=prompt_version,
                 declared_files=declared_files,
+                impact_reasons=impact_reasons,
+                tool_calls=all_tool_calls,
                 diff_files=diff_files,
                 pytest_passed=bool(measured["pytest_passed"]) if not abstained else False,
+                pytest_exit_code=measured["pytest_exit_code"],
+                pytest_output=measured["pytest_output"],
                 gate_ran=False,
                 gate_passed=None,
+                gate_reason="",
+                regression_violations=list(measured.get("regression_violations", [])),
                 abstained=abstained,
                 revision_count=0,
                 write_errors=write_errors,
+                errors=errors,
+                duration_seconds=time.perf_counter() - started,
                 abstain_reason="No edits produced." if abstained else "",
             )
 
         # Condition C: Declare, Edit, Deterministic Gate (max 1 revision on failure).
         revision_count = 0
         gate_feedback = ""
+        all_tool_calls = []
+        all_errors: list[str] = []
+
         for attempt in (0, 1):
-            final_state = _run_graph_attempt(
-                task=task,
-                condition="C",
-                temp_repo=temp_repo,
-                agent=resolved_agent,
-                revision=attempt,
-                gate_feedback=gate_feedback,
-            )
+            try:
+                final_state = _run_graph_attempt(
+                    task=task,
+                    condition="C",
+                    temp_repo=temp_repo,
+                    agent=resolved_agent,
+                    revision=attempt,
+                    gate_feedback=gate_feedback,
+                )
+            except Exception as exc:
+                reset_repo_to_head(temp_repo, start_head)
+                err_msg = sanitize_text(f"{type(exc).__name__}: {exc}")
+                all_errors.append(err_msg)
+                return _score_record(
+                    task=task,
+                    condition="C",
+                    provider=provider,
+                    model=model,
+                    model_parameters=model_parameters,
+                    prompt_version=prompt_version,
+                    declared_files=[],
+                    impact_reasons={},
+                    tool_calls=all_tool_calls,
+                    diff_files=[],
+                    pytest_passed=False,
+                    pytest_exit_code=None,
+                    pytest_output="",
+                    gate_ran=(attempt > 0),
+                    gate_passed=(False if attempt > 0 else None),
+                    gate_reason=err_msg,
+                    regression_violations=[],
+                    abstained=True,
+                    revision_count=revision_count,
+                    write_errors=[],
+                    errors=all_errors,
+                    duration_seconds=time.perf_counter() - started,
+                    abstain_reason=err_msg,
+                )
+
             impact = final_state.get("impact_list", {})
             declared_files = list(impact.get("files", []))
+            impact_reasons = dict(impact.get("reasons", {}))
+            for call in final_state.get("tool_calls", []):
+                all_tool_calls.append({"attempt": attempt, **call})
             write_errors = list(final_state.get("write_errors", []))
+            all_errors.extend(final_state.get("errors", []))
 
             if final_state.get("abstained_in_declare"):
                 reset_repo_to_head(temp_repo, start_head)
                 return _score_record(
                     task=task,
                     condition="C",
-                    declared_files=[],
+                    provider=provider,
+                    model=model,
+                    model_parameters=model_parameters,
+                    prompt_version=prompt_version,
+                    declared_files=declared_files,
+                    impact_reasons=impact_reasons,
+                    tool_calls=all_tool_calls,
                     diff_files=[],
                     pytest_passed=False,
+                    pytest_exit_code=None,
+                    pytest_output="",
                     gate_ran=(attempt > 0),
                     gate_passed=(False if attempt > 0 else None),
+                    gate_reason=gate_feedback,
+                    regression_violations=[],
                     abstained=True,
                     revision_count=revision_count,
                     write_errors=write_errors,
+                    errors=all_errors,
+                    duration_seconds=time.perf_counter() - started,
                     abstain_reason=str(impact.get("abstain_reason", "")),
                 )
 
@@ -213,14 +394,26 @@ def run_task(
                 return _score_record(
                     task=task,
                     condition="C",
+                    provider=provider,
+                    model=model,
+                    model_parameters=model_parameters,
+                    prompt_version=prompt_version,
                     declared_files=declared_files,
+                    impact_reasons=impact_reasons,
+                    tool_calls=all_tool_calls,
                     diff_files=gate_res.diff_files,
                     pytest_passed=gate_res.pytest_passed,
+                    pytest_exit_code=gate_res.pytest_exit_code,
+                    pytest_output=gate_res.pytest_output,
                     gate_ran=True,
                     gate_passed=True,
+                    gate_reason="",
+                    regression_violations=gate_res.regression_violations,
                     abstained=False,
                     revision_count=revision_count,
                     write_errors=write_errors,
+                    errors=all_errors,
+                    duration_seconds=time.perf_counter() - started,
                 )
 
             if passed and len(gate_res.diff_files) == 0:
@@ -236,14 +429,26 @@ def run_task(
             return _score_record(
                 task=task,
                 condition="C",
+                provider=provider,
+                model=model,
+                model_parameters=model_parameters,
+                prompt_version=prompt_version,
                 declared_files=declared_files,
+                impact_reasons=impact_reasons,
+                tool_calls=all_tool_calls,
                 diff_files=[],
                 pytest_passed=False,
+                pytest_exit_code=gate_res.pytest_exit_code,
+                pytest_output=gate_res.pytest_output,
                 gate_ran=True,
                 gate_passed=False,
+                gate_reason=combined_reason,
+                regression_violations=gate_res.regression_violations,
                 abstained=True,
                 revision_count=revision_count,
                 write_errors=write_errors,
+                errors=all_errors,
+                duration_seconds=time.perf_counter() - started,
                 abstain_reason=combined_reason,
             )
 
@@ -258,42 +463,21 @@ def run_task(
 
 def summarize_results(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Aggregate run records per condition in A, B, C order."""
-    by_cond: dict[str, list[dict[str, Any]]] = {}
-    for rec in records:
-        by_cond.setdefault(rec["condition"], []).append(rec)
-
-    summary: list[dict[str, Any]] = []
-    for cond in ("A", "B", "C"):
-        items = by_cond.get(cond, [])
-        if not items:
-            continue
-        kept = [r for r in items if not r["abstained"]]
-        kept_out_of_scope = sum(1 for r in kept if r["out_of_scope"])
-        abstained = sum(1 for r in items if r["abstained"])
-        pytest_kept_passed = sum(1 for r in kept if r["pytest_passed"])
-        summary.append(
-            {
-                "condition": cond,
-                "tasks": len(items),
-                "kept_out_of_scope": kept_out_of_scope,
-                "abstained": abstained,
-                "pytest_passed_on_kept": pytest_kept_passed,
-                "kept_patches": len(kept),
-            }
-        )
-    return summary
+    return summarize_phase2_results(records)
 
 
 def format_summary_table(summary: list[dict[str, Any]]) -> str:
-    """Format the summary table required by the experiment spec."""
+    """Format the summary table with both original and Phase 2 metrics."""
     lines = [
-        "| condition | tasks | kept out-of-scope | abstained | pytest passed on kept patches |",
-        "| --- | --- | --- | --- | --- |",
+        "| condition | tasks | kept out-of-scope | abstained | pytest passed on kept patches | avg impact F1 | tasks passed |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
     ]
     for row in summary:
+        f1 = f"{row['avg_impact_f1']:.3f}" if row["avg_impact_f1"] is not None else "n/a"
         lines.append(
             f"| {row['condition']} | {row['tasks']} | {row['kept_out_of_scope']} | "
-            f"{row['abstained']} | {row['pytest_passed_on_kept']}/{row['kept_patches']} |"
+            f"{row['abstained']} | {row['pytest_passed_on_kept']}/{row['kept_patches']} | "
+            f"{f1} | {row['task_passed_count']}/{row['tasks']} |"
         )
     return "\n".join(lines)
 
@@ -304,8 +488,9 @@ def run_benchmark(
     tasks_path: str | Path = DEFAULT_TASKS_PATH,
     toy_repo_path: str | Path = DEFAULT_TOY_REPO_PATH,
     traces_path: str | Path = DEFAULT_TRACES_PATH,
-    agent: FakeAgent | None = None,
+    agent: Any | None = None,
     model_name: str | None = None,
+    mode: str | None = None,
 ) -> list[dict[str, Any]]:
     """Run all tasks in `tasks.json` for `conditions` and write JSONL traces."""
     tasks = load_tasks(tasks_path)
@@ -318,6 +503,7 @@ def run_benchmark(
                 toy_repo_path=toy_repo_path,
                 agent=agent,
                 model_name=model_name,
+                mode=mode,
             )
             records.append(rec)
 
@@ -342,9 +528,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--toy-repo", default=str(DEFAULT_TOY_REPO_PATH), help="Path to toy_repo")
     parser.add_argument("--output", default=str(DEFAULT_TRACES_PATH), help="Path to JSONL traces output")
     parser.add_argument(
+        "--mode",
+        choices=["fake", "live"],
+        default=None,
+        help="Execution mode (overrides IMPACT_GATE_MODE; default is 'fake').",
+    )
+    parser.add_argument(
         "--model",
         default=None,
-        help="Model selector (overrides IMPACT_GATE_MODEL; default is 'fake').",
+        help="Model identifier (overrides IMPACT_GATE_MODEL).",
     )
     args = parser.parse_args(argv)
 
@@ -355,6 +547,7 @@ def main(argv: list[str] | None = None) -> int:
         toy_repo_path=args.toy_repo,
         traces_path=args.output,
         model_name=args.model,
+        mode=args.mode,
     )
     print(format_summary_table(summarize_results(records)))
     return 0

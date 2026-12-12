@@ -345,6 +345,11 @@ def default_task_scripts() -> dict[str, TaskScript]:
 class FakeAgent:
     """Offline scripted agent used by default and in unit tests."""
 
+    provider: str = "fake"
+    model: str = "fake"
+    model_parameters: dict[str, Any] = {}
+    prompt_version: str = "v2-phase2"
+
     def __init__(self, scripts: dict[str, TaskScript] | None = None) -> None:
         self.scripts = default_task_scripts()
         if scripts:
