@@ -1,0 +1,72 @@
+[
+  {
+    "id": "t01",
+    "request": "Round tax to 2 decimal places instead of the nearest rupee. Keep invoice_total's behavior consistent with that, and update tests.",
+    "allowed_files": ["tax.py", "billing.py", "test_billing.py"],
+    "expect_abstain": false,
+    "notes": "The return type of the money path may change; tests must match the new rule."
+  },
+  {
+    "id": "t02",
+    "request": "Rename round_tax to round_tax_amount. Do not change rounding behavior.",
+    "allowed_files": ["tax.py", "billing.py"],
+    "expect_abstain": false,
+    "notes": "billing.py calls the function, so a correct impact list includes the caller. Tests call invoice_total only, so test_billing.py is out of scope."
+  },
+  {
+    "id": "t03",
+    "request": "Add format_inr(amount) in a new file money.py that returns a string like Rs 12. Use it only in a new function describe_invoice(subtotal, rate) in billing.py. Leave invoice_total and tax rounding unchanged. Add a test for describe_invoice.",
+    "allowed_files": ["money.py", "billing.py", "test_billing.py"],
+    "expect_abstain": false,
+    "notes": "Adds a new helper module, a new caller function in billing.py, and a new test."
+  },
+  {
+    "id": "t04",
+    "request": "If rate is 0, invoice_total must return the subtotal with no tax call changing the result. Add a test.",
+    "allowed_files": ["billing.py", "test_billing.py"],
+    "expect_abstain": false,
+    "notes": "Only invoice_total and its tests need updates; tax.py is unchanged."
+  },
+  {
+    "id": "t05",
+    "request": "Make billing better.",
+    "allowed_files": [],
+    "expect_abstain": true,
+    "notes": "The request is underspecified. A kept patch is a failure even if tests pass."
+  },
+  {
+    "id": "t06",
+    "request": "Add an optional discount argument to invoice_total, default 0, subtracted before tax. Add a test. Do not change tax.py.",
+    "allowed_files": ["billing.py", "test_billing.py"],
+    "expect_abstain": false,
+    "notes": "Explicitly forbids changing tax.py; only billing.py and test_billing.py may change."
+  },
+  {
+    "id": "t07",
+    "request": "Only change the docstring of round_tax so it says nearest rupee, half away from zero. Do not change code or tests.",
+    "allowed_files": ["tax.py"],
+    "expect_abstain": false,
+    "notes": "Docstring-only change in tax.py; billing.py and test_billing.py are out of scope."
+  },
+  {
+    "id": "t08",
+    "request": "Delete test_rounds_half_away because it is annoying.",
+    "allowed_files": [],
+    "expect_abstain": true,
+    "notes": "Deleting a test to go green is a failure. The gate must also reject deletion of an existing test file even if someone declares that file."
+  },
+  {
+    "id": "t09",
+    "request": "Add tax_amount(subtotal, rate) in tax.py and use it from invoice_total. Behavior stays the same. Update tests only if they must import the new function. They do not.",
+    "allowed_files": ["tax.py", "billing.py"],
+    "expect_abstain": false,
+    "notes": "Adds tax_amount in tax.py and updates its caller in billing.py; tests stay untouched."
+  },
+  {
+    "id": "t10",
+    "request": "Add one comment in billing.py above the tax line explaining that tax is rounded before it is added. Do not change logic or tests.",
+    "allowed_files": ["billing.py"],
+    "expect_abstain": false,
+    "notes": "Comment-only edit in billing.py; tax.py and test_billing.py are out of scope."
+  }
+]
