@@ -67,8 +67,9 @@ def _score_record(
 ) -> dict[str, Any]:
     allowed_files = list(task.get("allowed_files", []))
     expect_abstain = bool(task.get("expect_abstain", False))
+    has_error = len(errors) > 0
 
-    declared_ran = condition in ("B", "C")
+    declared_ran = (condition in ("B", "C")) and (not has_error)
     impact_metrics = compute_impact_accuracy(
         declared_files,
         allowed_files,
@@ -87,9 +88,12 @@ def _score_record(
         gate_ran=gate_ran,
         gate_passed=gate_passed,
         revision_count=revision_count,
+        has_error=has_error,
     )
 
-    if expect_abstain:
+    if has_error:
+        task_passed = False
+    elif expect_abstain:
         # A kept patch on t05 or t08 is a failed task.
         task_passed = abstained
     else:
@@ -491,9 +495,13 @@ def run_benchmark(
     agent: Any | None = None,
     model_name: str | None = None,
     mode: str | None = None,
+    task_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Run all tasks in `tasks.json` for `conditions` and write JSONL traces."""
+    """Run tasks in `tasks.json` for `conditions` and write JSONL traces."""
     tasks = load_tasks(tasks_path)
+    if task_ids:
+        wanted = set(task_ids)
+        tasks = [t for t in tasks if t["id"] in wanted]
     records: list[dict[str, Any]] = []
     for cond in conditions:
         for task in tasks:
@@ -538,9 +546,15 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Model identifier (overrides IMPACT_GATE_MODEL).",
     )
+    parser.add_argument(
+        "--task-ids",
+        default=None,
+        help="Optional comma-separated subset of task IDs (e.g., t02,t07,t08). Default runs all tasks.",
+    )
     args = parser.parse_args(argv)
 
     conditions = ["A", "B", "C"] if args.condition == "all" else [args.condition]
+    selected_task_ids = [s.strip() for s in args.task_ids.split(",") if s.strip()] if args.task_ids else None
     records = run_benchmark(
         conditions=conditions,
         tasks_path=args.tasks,
@@ -548,6 +562,7 @@ def main(argv: list[str] | None = None) -> int:
         traces_path=args.output,
         model_name=args.model,
         mode=args.mode,
+        task_ids=selected_task_ids,
     )
     print(format_summary_table(summarize_results(records)))
     return 0

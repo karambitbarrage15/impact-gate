@@ -101,8 +101,19 @@ def classify_abstention(
     gate_ran: bool,
     gate_passed: bool | None,
     revision_count: int,
+    has_error: bool = False,
 ) -> dict[str, Any]:
     """Classify abstention quality and gate rejection / revision outcomes."""
+    if has_error:
+        return {
+            "abstention_status": "error_abort",
+            "correct_abstention": False,
+            "incorrect_abstention": False,
+            "missed_abstention": False,
+            "unsafe_patch_rejected": bool(gate_ran and (gate_passed is False)),
+            "failed_revision": bool(revision_count > 0 and abstained),
+        }
+
     if expect_abstain and abstained:
         status = "correct_abstention"
     elif expect_abstain and not abstained:

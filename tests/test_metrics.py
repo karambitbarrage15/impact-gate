@@ -85,6 +85,12 @@ def test_abstention_classification_and_summary() -> None:
     assert false_abstain["unsafe_patch_rejected"] is True
     assert false_abstain["failed_revision"] is True
 
+    err_abort = classify_abstention(
+        expect_abstain=True, abstained=True, gate_ran=False, gate_passed=None, revision_count=0, has_error=True
+    )
+    assert err_abort["abstention_status"] == "error_abort"
+    assert err_abort["correct_abstention"] is False
+
     summary = summarize_phase2_results(
         [
             {

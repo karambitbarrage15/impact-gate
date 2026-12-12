@@ -242,7 +242,7 @@ class OpenRouterAgent:
         if response_format is not None:
             kwargs["response_format"] = response_format
 
-        max_attempts = 3
+        max_attempts = 4
         for attempt in range(max_attempts):
             try:
                 return self._client.chat.completions.create(**kwargs)
@@ -252,7 +252,7 @@ class OpenRouterAgent:
                 ) from exc
             except openai.RateLimitError as exc:
                 if attempt < max_attempts - 1:
-                    self._sleep(1.5 * (attempt + 1))
+                    self._sleep(4.0 * (attempt + 1))
                     continue
                 raise OpenRouterAPIError(
                     f"OpenRouter rate limit exceeded for model '{self.model}'."
