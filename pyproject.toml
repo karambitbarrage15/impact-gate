@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "impact-gate"
+version = "0.1.0"
+description = "Small SDLC experiment comparing immediate edits, declared impact, and deterministic diff/test gating."
+requires-python = ">=3.10"
+dependencies = [
+    "langgraph",
+    "langchain-core",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
